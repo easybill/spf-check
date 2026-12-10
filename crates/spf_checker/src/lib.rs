@@ -32,8 +32,37 @@ impl SpnResolver for TokioAsyncResolver {
     }
 }
 
+const SPF_VERSION: &str = "v=spf1";
+
 fn is_spf_record(txt: &str) -> bool {
-    txt == "v=spf1" || txt.starts_with("v=spf1 ")
+    let is_version = txt
+        .get(..SPF_VERSION.len())
+        .is_some_and(|version| version.eq_ignore_ascii_case(SPF_VERSION));
+    let ends_version = txt
+        .get(SPF_VERSION.len()..)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '));
+
+    is_version && ends_version
+}
+
+/// Term names are case-insensitive (RFC 7208, section 4.6.1), but `decon-spf` only recognizes
+/// lowercase ones. Values stay untouched, since macro letters are case-sensitive.
+fn lowercase_term_names(record: &str) -> String {
+    record
+        .split_whitespace()
+        .map(lowercase_term_name)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn lowercase_term_name(term: &str) -> String {
+    if term.eq_ignore_ascii_case(SPF_VERSION) {
+        return SPF_VERSION.to_owned();
+    }
+
+    let (name, value) = term.split_at(term.find([':', '/', '=']).unwrap_or(term.len()));
+
+    format!("{}{value}", name.to_ascii_lowercase())
 }
 
 fn select_single_spf_record(
@@ -197,7 +226,7 @@ impl SpfChecker {
                 continue;
             };
 
-            let spf = Spf::from_str(&spf_txt).context("SPF_PARSE_FAILED")?;
+            let spf = Spf::from_str(&lowercase_term_names(&spf_txt)).context("SPF_PARSE_FAILED")?;
 
             let mut includes = Vec::new();
             let mut redirect = None;
@@ -341,6 +370,49 @@ mod tests {
         let result = select_single_spf_record(records).unwrap();
 
         assert_eq!(result, Some("v=spf1 ip4:192.0.2.2 -all".to_string()));
+    }
+
+    #[test]
+    fn test_select_single_spf_record_accepts_uppercase_version() {
+        let records = txt_records(&["V=SPF1 include:spf.easybill-mail.de -all"]);
+
+        let result = select_single_spf_record(records).unwrap();
+
+        assert_eq!(
+            result,
+            Some("V=SPF1 include:spf.easybill-mail.de -all".to_string())
+        );
+    }
+
+    #[test]
+    fn test_lowercase_term_names_keeps_values() {
+        let cases = [
+            ("V=SPF1 -ALL", "v=spf1 -all"),
+            (
+                "v=spf1 IP4:192.0.2.10 ip6:2001:DB8::10",
+                "v=spf1 ip4:192.0.2.10 ip6:2001:DB8::10",
+            ),
+            (
+                "v=spf1 ~Include:SPF.Example.com",
+                "v=spf1 ~include:SPF.Example.com",
+            ),
+            (
+                "v=spf1 A/24 MX:Example.com/24",
+                "v=spf1 a/24 mx:Example.com/24",
+            ),
+            (
+                "v=spf1 Redirect=_SPF.Example.com",
+                "v=spf1 redirect=_SPF.Example.com",
+            ),
+            (
+                "v=spf1 EXISTS:%{I}.%{d}.Example.com",
+                "v=spf1 exists:%{I}.%{d}.Example.com",
+            ),
+        ];
+
+        for (record, expected) in cases {
+            assert_eq!(lowercase_term_names(record), expected, "record: {record}");
+        }
     }
 
     #[test]
@@ -689,6 +761,25 @@ mod tests {
         let error = check_error(&mock_resolver, "example.com", "target.com").await;
 
         assert_eq!(error, "DNS_LOOKUP_FAILED");
+    }
+
+    #[tokio::test]
+    async fn test_uppercase_terms_are_resolved() {
+        let mock_resolver = MockResolver::new();
+        mock_resolver.add_record("target.com", "v=spf1 ip4:192.0.2.10 -all");
+        mock_resolver.add_record(
+            "example.com",
+            "v=spf1 A MX IP4:192.0.2.10 Include:_spf.example.com -ALL",
+        );
+        mock_resolver.add_record("_spf.example.com", "v=spf1 -all");
+
+        let result = check(&mock_resolver, "example.com", "target.com").await;
+
+        assert!(result.found);
+        assert_eq!(
+            result.included_domains,
+            Some(vec!["_spf.example.com".to_string()])
+        );
     }
 
     #[tokio::test]
