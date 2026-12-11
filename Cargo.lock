@@ -163,7 +163,8 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 [[package]]
 name = "decon-spf"
 version = "0.3.3"
-source = "git+https://github.com/coreequip/rust-decon-spf#47d29e36bba9adbd8e323cb0486e0c30afb381a2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d4af63070d942189cc82a0a2c69480422ec03ee30f6f22e238386e52c0b633a3"
 dependencies = [
  "ipnetwork 0.20.0",
  "lazy_static",
@@ -912,7 +913,7 @@ dependencies = [
 
 [[package]]
 name = "spf-check"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -931,12 +932,11 @@ dependencies = [
 name = "spf_checker"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "async-trait",
- "chrono",
  "decon-spf",
  "fake_dns",
  "ipnetwork 0.21.1",
+ "thiserror",
  "tokio",
  "trust-dns-resolver",
 ]

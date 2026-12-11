@@ -44,29 +44,31 @@ There is currently **no top-level `tests/` directory and no `benches/` directory
 ### Module Map
 
 - **`src/main.rs`** (binary `spf-check`) — server bootstrap (binds `0.0.0.0` on the port from `PORT`, default `8080`), axum router, request/response structs (`SpfCheckParams`, `SpfCheckResponse`, `ErrorResponse`), `log_message` helper, and the `TokioAsyncResolver` factory. Depends on `spf_checker` via path dependency.
-- **`crates/spf_checker/src/lib.rs`** (library `spf_checker`) — `SpfChecker` struct holding an `Arc<dyn SpnResolver + Send + Sync>`. The `SpnResolver` trait abstracts DNS so tests can substitute a `MockResolver` instead of hitting real DNS. `TokioAsyncResolver` implements `SpnResolver` for production. `DNS_LOOKUP_LIMIT = 10` enforces the SPF lookup budget. SPF-specific dependencies (`decon-spf`, `ipnetwork`, `async-trait`, `trust-dns-resolver`) live here.
+- **`crates/spf_checker/src/lib.rs`** (library `spf_checker`) — `SpfChecker` struct holding an `Arc<dyn SpnResolver + Send + Sync>`. The `SpnResolver` trait abstracts DNS so tests can substitute a `MockResolver` instead of hitting real DNS. `TokioAsyncResolver` implements `SpnResolver` for production. `DNS_LOOKUP_LIMIT = 10` enforces the SPF lookup limit and `DEFAULT_TIME_BUDGET` the time budget per check. SPF-specific dependencies (`decon-spf`, `ipnetwork`, `async-trait`, `thiserror`, `tokio` for timeouts, `trust-dns-resolver`) live here.
 - **`src/html/ui.html`** — a self-contained HTML page; no separate frontend build step.
 
 ## Check Behavior
 
-The check verifies that the `domain` authorizes every sending IP the `target` advertises. `SpfChecker::check` resolves both SPF chains with a single walker (`resolve`) and compares the results.
+`SpfChecker::check` evaluates the SPF record of `domain` the way receivers do (RFC 7208), for every sending network of the `target`, and reports the receiver's result (`SpfResult`).
 
-A `target` is considered "covered" by `domain` if **either**:
+1. **Resolve the target** (`resolve_target_networks`). The target is expected to be the SPF record of a sending service that lists the networks it sends from, so its chain is flattened without regard to order: every pass-qualified `ip4`/`ip6` network, following pass-qualified includes and the redirect. These networks are the *probes*. A target without networks gets the single probe `ByName`, which only an `include:` of the target (or `all`) matches.
+2. **Evaluate the domain** (`evaluate_record`), terms left to right. The first term that matches a probe decides its result by the term's qualifier (`+` pass, `-` fail, `~` softfail, `?` neutral). Evaluation of the domain's record stops at the first probe decided other than `pass`, or when every probe is decided.
+   - `ip4`/`ip6` matches the probes it contains. A wider network covers a narrower one, not the other way around; IPv4 never covers IPv6; a partial overlap does not match.
+   - `include:` of the target by name matches every probe without a lookup. Any other `include:` is evaluated recursively; it matches the probes for which it results in `pass` (RFC 7208, section 5.2).
+   - `all` matches every remaining probe.
+   - `a`, `mx`, `ptr` and `exists` are **intentionally not resolved**: they never match, but count towards the lookup limit.
+   - Probes no term matched get the result of `redirect=`, or `neutral`. A `redirect` is ignored if the record contains `all` (section 6.1).
+3. **Errors end the evaluation where they occur**, as for receivers. Terms after the deciding one are never evaluated, so errors there do not matter.
+   - `temperror`: a lookup failed (timeout, SERVFAIL, REFUSED, ...) or was still pending when the time budget ran out (`DEFAULT_TIME_BUDGET`, 2 s, shared by target and domain; set with `SpfChecker::with_time_budget`; HTTP clients must wait longer). Lookups that answer immediately, such as cached ones, still succeed after the budget has run out.
+   - `permerror`: a syntax error anywhere in a record (the whole record is invalid, section 4.6), more than one SPF record (section 4.5), an `include:`/`redirect=` domain without SPF record, more than 10 lookups for `include`, `a`, `mx`, `ptr`, `exists` and `redirect` (section 4.6.4; the lookup of the domain itself does not count), or an `include:`/`redirect=` domain with a macro (`UNSUPPORTED_MACRO`). Macros are not expanded, since receivers expand them with the sender's IP and address; looking such a name up literally would give an answer that depends on the resolver (SERVFAIL or NXDOMAIN). This is `permerror`, not `temperror`, because only a change to the record resolves it.
+   - NXDOMAIN, or NOERROR without TXT records, means no SPF record. For the domain itself the result is `none`, which is not an error.
+   - A failure while resolving the **target** makes the result `temperror`, unless the domain passes by including the target by name, has no record, or ends in an error of its own (`conclude`).
+   - `CheckResult::error` holds the error. `temperror` is the only result another attempt may change, so clients shorten their cache lifetime on it.
+4. Records are looked up once per check (`Evaluation::records`); `visited` counts the actual lookups.
 
-1. **Coverage via include** — `domain`'s SPF chain includes the `target` by name (e.g. `include:spf.easybill-mail.de`), at any depth; **or**
-2. **Coverage by IP** — every `ip4`/`ip6` network in the `target`'s resolved SPF chain is contained in some `ip4`/`ip6` network of `domain`'s resolved chain. A wider network on the `domain` side covers a narrower one on the `target` side (e.g. `ip4:192.0.2.0/24` covers `ip4:192.0.2.10`), but not the other way around. IPv4 never covers IPv6. A `target` without any `ip4`/`ip6` networks is never covered by IP.
+Records are parsed term by term (`parse_spf_record`) instead of with `Spf::from_str`, so there is no length limit. Term names are lowercased first (`lowercase_term_names`), since they are case-insensitive (section 4.6.1) but `decon-spf` only recognizes lowercase ones; values stay untouched, because macro letters are case-sensitive. Every modifier but `redirect` (`exp`, RFC 6652 `ra`/`rp`/`rr`, unknown ones) is ignored, as section 6 requires for unknown modifiers; the values of unevaluated mechanisms are not validated.
 
-### Resolving a Chain (`resolve`)
-
-1. Fetch the SPF record of the domain (`SpnResolver::find_spf_record`). A domain with more than one SPF record fails with `MULTIPLE_SPF_RECORDS` (RFC 7208, section 4.5).
-   Term names are lowercased before parsing (`lowercase_term_names`), since they are case-insensitive (RFC 7208, section 4.6.1) but `decon-spf` only recognizes lowercase ones. Values stay untouched, because macro letters are case-sensitive.
-2. Collect every pass-qualified (`+`, the default) `ip4`/`ip6` network and every pass-qualified `include:` domain. Mechanisms with `-`, `~` or `?` qualifiers are ignored, as they never authorize anything.
-3. Follow `include:` references first (in record order), then `redirect=`. A `redirect` is ignored if the record contains an `all` mechanism (RFC 7208, section 6.1).
-4. **DNS lookup budget.** At most 10 lookups for `include` and `redirect` per chain; the lookup of the domain itself does not count. When the budget is reached, resolution stops and the networks and include names collected so far are used for the comparison. This is logged, not treated as an error.
-
-`a`, `mx`, `ptr` and `exists` mechanisms are **intentionally not resolved**.
-
-`fallback_check` in `CheckResult` and in the API response is `true` whenever the target was not included by name and the IP networks were compared, regardless of the outcome. It is `false` when the target was found by name.
+`included_domains` lists the evaluated `include:` domains in evaluation order.
 
 Domain names are normalized (`normalize_domain`: trimmed, trailing dot removed, lowercased) both for the `domain`/`target` input and for `include:`/`redirect=` values read from records, since DNS names are case-insensitive.
 
@@ -84,25 +86,24 @@ Domain names are normalized (`normalize_domain`: trimmed, trailing dot removed, 
 
 `GET /api/v1/check-spf?domain={domain}&target={target}` — both query parameters are required. Both are normalized with `normalize_domain` before the check, and the response echoes the normalized values.
 
-**Success (`200 OK`)** — JSON body matching `SpfCheckResponse` in `main.rs`:
+**Success (`200 OK`)** — every completed check, including `permerror` and `temperror`. JSON body matching `SpfCheckResponse` in `main.rs`:
 
 ```json
 {
-  "found": true,
-  "checked_domains": 2,
+  "result": "pass",
+  "checked_domains": 3,
   "domain": "example.com",
   "target": "spf.easybill-mail.de",
   "elapsed_ms": 42,
-  "has_spf_record": true,
   "spf_record": "v=spf1 include:spf.easybill-mail.de ~all",
   "included_domains": ["spf.easybill-mail.de"],
-  "fallback_check": false
+  "error": null
 }
 ```
 
-**Invalid input (`400 BAD_REQUEST`)** — a missing parameter (rejected by axum), or a `domain`/`target` that is empty after normalization. The latter returns `{ "error": "INVALID_DOMAIN" }`.
+`result` is one of `pass`, `fail`, `softfail`, `neutral`, `none`, `permerror`, `temperror`. `error` is `null` or `{ "domain": "...", "reason": "DNS_LOOKUP_FAILED" | "TIME_BUDGET_EXCEEDED" | "MULTIPLE_SPF_RECORDS" | "MISSING_SPF_RECORD" | "SPF_PARSE_FAILED" | "DNS_LOOKUP_LIMIT_EXCEEDED" | "UNSUPPORTED_MACRO", "detail": "<resolver or parser message>" }`.
 
-**Failure (`404 NOT_FOUND`)** — currently used for any resolution error (DNS failure, SPF parse failure, multiple SPF records). Body: `{ "error": "<message>" }`. The status mapping is intentionally coarse today; revisit if richer client-side error handling is needed.
+**Invalid input (`400 BAD_REQUEST`)** — a missing parameter (rejected by axum), or a `domain`/`target` that is empty after normalization. The latter returns `{ "error": "INVALID_DOMAIN" }`.
 
 ## Language & Documentation
 
@@ -120,7 +121,7 @@ Domain names are normalized (`normalize_domain`: trimmed, trailing dot removed, 
 ## Testing & Benchmarking
 
 - **Unit tests** belong next to the module under `#[cfg(test)] mod tests` and must use the `SpnResolver` trait with a mock (see `MockResolver` in `crates/spf_checker/src/lib.rs`). Never hit real DNS in unit tests.
-- Code that needs a real `TokioAsyncResolver` uses the `fake_dns` crate instead of real DNS: `fake_dns::resolver(zone)` starts a minimal DNS server on localhost that answers TXT queries from a fixed zone (NXDOMAIN otherwise) and returns a resolver that only queries it. This covers the `TokioAsyncResolver` implementation of `SpnResolver` (`crates/spf_checker/tests/tokio_resolver.rs`) and the HTTP handler tests in `main.rs`, which build the router with `app(SpfChecker::new(resolver))`.
+- Code that needs a real `TokioAsyncResolver` uses the `fake_dns` crate instead of real DNS: `fake_dns::resolver(zone)` starts a minimal DNS server on localhost that answers TXT queries from a fixed zone (NXDOMAIN otherwise) and returns a resolver that only queries it. `fake_dns::resolver_failing(zone, servfail_domains)` additionally answers SERVFAIL for the given domains. This covers the `TokioAsyncResolver` implementation of `SpnResolver` (`crates/spf_checker/tests/tokio_resolver.rs`) and the HTTP handler tests in `main.rs`, which build the router with `app(SpfChecker::new(resolver))`.
 - **Integration tests** belong in a dedicated top-level `tests/` directory (create it on first need). The HTTP tests stay in `main.rs` for now, because a binary crate's private items (such as `app`) are not reachable from `tests/`.
 - **Benchmarks**: there is no `benches/` directory yet. Add one (with `criterion` or similar) before relying on `cargo bench`.
 - Performance budgets are not formally defined. Until they are, treat regressions in `elapsed_ms` from the existing handler tests as the informal signal.
@@ -144,12 +145,12 @@ Domain names are normalized (`normalize_domain`: trimmed, trailing dot removed, 
 
 ## Error Handling
 
-- For application/binary code that uses `Result`, use [`anyhow`](https://docs.rs/anyhow) (`use anyhow::Result;`). Both the binary `spf-check` and the library `spf_checker` currently use `anyhow`.
-- The `spf_checker` library should eventually expose typed errors via [`thiserror`](https://docs.rs/thiserror) so consumers can match on and react to specific variants. This conversion has not happened yet — the library still surfaces `anyhow::Error`. Switch to `thiserror` for `spf_checker`'s public API when refactoring its error surface.
+- For application/binary code that uses `Result`, use [`anyhow`](https://docs.rs/anyhow) (`use anyhow::Result;`). The binary `spf-check` uses `anyhow`.
+- The `spf_checker` library exposes typed errors via [`thiserror`](https://docs.rs/thiserror): `LookupError` from `SpnResolver::find_spf_record`, and `EvaluationError` with `ErrorKind` in `CheckResult::error`. `SpfChecker::check` itself cannot fail: errors are part of the SPF result. Keep it that way, so consumers can match on specific variants.
 
 ## Dependencies & Build
 
-- `decon-spf` is pinned to a fork: `https://github.com/coreequip/rust-decon-spf`, because of an upstream bug. Revisit on dependency updates and switch back to crates.io once the fix lands upstream. The dependency lives in `crates/spf_checker/Cargo.toml`, not the binary.
+- `decon-spf` comes from crates.io. Only its term parsers (`ParsedMechanism`, `Mechanism`) are used, never `Spf::from_str`, whose 512-character record limit is too low for real records (a fork raising it to 1024 was used before). Keep it that way, or the length limit returns. The dependency lives in `crates/spf_checker/Cargo.toml`, not the binary.
 - `decon-spf` still depends on `ipnetwork` 0.20, so `Cargo.lock` contains both 0.20 and the newer version `spf_checker` uses directly. This is harmless: `ip4`/`ip6` values are taken from `decon-spf` as strings and parsed with our own `ipnetwork` version. Drop the duplicate once `decon-spf` is updated.
 - Release profile already enables LTO:
   ```toml
