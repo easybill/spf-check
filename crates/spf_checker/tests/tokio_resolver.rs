@@ -2,7 +2,7 @@
 //! server on localhost, so no real DNS is involved.
 
 use fake_dns::Zone;
-use spf_checker::SpnResolver;
+use spf_checker::{LookupError, SpnResolver};
 
 #[tokio::test]
 async fn test_finds_spf_record_among_other_txt_records() {
@@ -72,10 +72,19 @@ async fn test_rejects_multiple_spf_records() {
 }
 
 #[tokio::test]
-async fn test_fails_for_unknown_domain() {
+async fn test_returns_none_for_unknown_domain() {
     let resolver = fake_dns::resolver(Zone::new()).await;
+
+    let record = resolver.find_spf_record("example.com").await.unwrap();
+
+    assert_eq!(record, None);
+}
+
+#[tokio::test]
+async fn test_fails_on_servfail() {
+    let resolver = fake_dns::resolver_failing(Zone::new(), &["example.com"]).await;
 
     let error = resolver.find_spf_record("example.com").await.unwrap_err();
 
-    assert_eq!(error.to_string(), "DNS_LOOKUP_FAILED");
+    assert!(matches!(error, LookupError::Failed(_)), "error: {error:?}");
 }

@@ -70,7 +70,7 @@ async function checkSpf(domain) {
                 if (response.statusCode > 299) {
                     console.log(`${domain}: ${duration}ms (error: ${jsonData.error})`);
                 } else {
-                    console.log(`${domain}: ${duration}ms (reported: ${jsonData.elapsed_ms ?? '-'}) - Found: ${jsonData.found ?? '-'} (checked ${jsonData.checked_domains ?? 'no'} domains)`);
+                    console.log(`${domain}: ${duration}ms (reported: ${jsonData.elapsed_ms ?? '-'}) - Result: ${jsonData.result ?? '-'} (checked ${jsonData.checked_domains ?? 'no'} domains)`);
                 }
                 resolve();
             });

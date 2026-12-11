@@ -8,7 +8,7 @@ use axum::{
     Router,
 };
 use serde::{Deserialize, Serialize};
-use spf_checker::{normalize_domain, CheckResult, SpfChecker};
+use spf_checker::{normalize_domain, CheckResult, EvaluationError, SpfChecker};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use tokio::net::TcpListener;
 use trust_dns_resolver::config::{ResolverConfig, ResolverOpts};
@@ -30,15 +30,31 @@ struct SpfCheckParams {
 
 #[derive(Debug, Serialize)]
 struct SpfCheckResponse {
-    found: bool,
+    result: &'static str,
     checked_domains: usize,
     domain: String,
     target: String,
     elapsed_ms: u64,
-    has_spf_record: bool,
     spf_record: Option<String>,
-    included_domains: Option<Vec<String>>,
-    fallback_check: bool,
+    included_domains: Vec<String>,
+    error: Option<EvaluationErrorResponse>,
+}
+
+#[derive(Debug, Serialize)]
+struct EvaluationErrorResponse {
+    domain: String,
+    reason: &'static str,
+    detail: String,
+}
+
+impl From<EvaluationError> for EvaluationErrorResponse {
+    fn from(error: EvaluationError) -> Self {
+        Self {
+            domain: error.domain,
+            reason: error.kind.code(),
+            detail: error.detail,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -70,68 +86,39 @@ async fn check_spf(Query(params): Query<SpfCheckParams>, checker: State<SpfCheck
         return (StatusCode::BAD_REQUEST, Json(error)).into_response();
     }
 
-    match checker.check(&params.domain, &params.target).await {
-        Ok(CheckResult {
-            found,
-            visited,
-            spf_record,
-            included_domains,
-            fallback_check,
-        }) => {
-            let elapsed_ms = start.elapsed().as_millis() as u64;
+    let result = checker.check(&params.domain, &params.target).await;
+    let CheckResult {
+        result,
+        error,
+        visited,
+        spf_record,
+        included_domains,
+    } = result;
+    let elapsed_ms = start.elapsed().as_millis() as u64;
 
-            let status_msg = match (fallback_check, found) {
-                (true, true) => {
-                    format!(
-                        "\"{}\" covers all IP networks of \"{}\" ({}ms)",
-                        params.domain, params.target, elapsed_ms
-                    )
-                }
-                (true, false) => {
-                    format!(
-                        "\"{}\" does not cover all IP networks of \"{}\" ({}ms)",
-                        params.domain, params.target, elapsed_ms
-                    )
-                }
-                (false, _) => {
-                    format!(
-                        "Successfully checked \"{}\" for \"{}\" ({}ms)",
-                        params.domain, params.target, elapsed_ms
-                    )
-                }
-            };
+    let error_msg = error
+        .as_ref()
+        .map(|error| format!(", {error}"))
+        .unwrap_or_default();
+    log_message(format!(
+        "Checked \"{}\" for \"{}\": {}{error_msg} ({elapsed_ms}ms)",
+        params.domain,
+        params.target,
+        result.code()
+    ));
 
-            log_message(status_msg);
+    let response = SpfCheckResponse {
+        result: result.code(),
+        checked_domains: visited,
+        domain: params.domain,
+        target: params.target,
+        elapsed_ms,
+        spf_record,
+        included_domains,
+        error: error.map(Into::into),
+    };
 
-            let response = SpfCheckResponse {
-                found,
-                checked_domains: visited,
-                domain: params.domain,
-                target: params.target,
-                elapsed_ms,
-                has_spf_record: spf_record.is_some(),
-                spf_record,
-                included_domains,
-                fallback_check,
-            };
-
-            (StatusCode::OK, Json(response)).into_response()
-        }
-        Err(err) => {
-            let elapsed_ms = start.elapsed().as_millis() as u64;
-
-            log_message(format!(
-                "Failed to check \"{}\" for \"{}\": {} ({}ms)",
-                params.domain, params.target, err, elapsed_ms
-            ));
-
-            let error = ErrorResponse {
-                error: err.to_string(),
-            };
-
-            (StatusCode::NOT_FOUND, Json(error)).into_response()
-        }
-    }
+    (StatusCode::OK, Json(response)).into_response()
 }
 
 async fn health() -> StatusCode {
@@ -224,29 +211,51 @@ mod tests {
     /// The real-world setups from the library tests: one customer including easybill by name,
     /// one redirecting to a flattened record that lists easybill's IP directly.
     async fn test_app() -> Router {
-        let resolver = fake_dns::resolver(fake_dns::Zone::from([
-            (
-                "spf.easybill-mail.de",
-                vec![vec!["v=spf1 include:ipv4.spf.easybill-mail.de"]],
-            ),
-            (
-                "ipv4.spf.easybill-mail.de",
-                vec![vec!["v=spf1 ip4:167.235.178.61"]],
-            ),
-            (
-                "example.com",
-                vec![vec!["v=spf1 include:spf.easybill-mail.de ~all"]],
-            ),
-            (
-                "auc-online.de",
-                vec![vec!["v=spf1 redirect=auc-online.de.spf.hornetdmarc.com"]],
-            ),
-            (
-                "auc-online.de.spf.hornetdmarc.com",
-                vec![vec!["v=spf1 ip4:167.235.178.61 ~all"]],
-            ),
-            ("other.com", vec![vec!["v=spf1 ip4:192.0.2.10 -all"]]),
-        ]))
+        let resolver = fake_dns::resolver_failing(
+            fake_dns::Zone::from([
+                (
+                    "spf.easybill-mail.de",
+                    vec![vec!["v=spf1 include:ipv4.spf.easybill-mail.de"]],
+                ),
+                (
+                    "ipv4.spf.easybill-mail.de",
+                    vec![vec!["v=spf1 ip4:167.235.178.61"]],
+                ),
+                (
+                    "example.com",
+                    vec![vec!["v=spf1 include:spf.easybill-mail.de ~all"]],
+                ),
+                (
+                    "auc-online.de",
+                    vec![vec!["v=spf1 redirect=auc-online.de.spf.hornetdmarc.com"]],
+                ),
+                (
+                    "auc-online.de.spf.hornetdmarc.com",
+                    vec![vec!["v=spf1 ip4:167.235.178.61 ~all"]],
+                ),
+                ("other.com", vec![vec!["v=spf1 ip4:192.0.2.10 -all"]]),
+                (
+                    "broken-before.example",
+                    vec![vec![
+                        "v=spf1 include:broken.example include:spf.easybill-mail.de -all",
+                    ]],
+                ),
+                (
+                    "broken-after.example",
+                    vec![vec![
+                        "v=spf1 include:spf.easybill-mail.de include:broken.example -all",
+                    ]],
+                ),
+                (
+                    "twice.example",
+                    vec![
+                        vec!["v=spf1 include:spf.easybill-mail.de -all"],
+                        vec!["v=spf1 -all"],
+                    ],
+                ),
+            ]),
+            &["broken.example"],
+        )
         .await;
 
         app(SpfChecker::new(resolver))
@@ -268,47 +277,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_check_spf_found_by_include() {
+    async fn test_check_spf_passes_by_include() {
         let (status, body) =
             get_json("/api/v1/check-spf?domain=example.com&target=spf.easybill-mail.de").await;
 
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["found"], true);
-        assert_eq!(body["fallback_check"], false);
+        assert_eq!(body["result"], "pass");
         assert_eq!(body["domain"], "example.com");
         assert_eq!(body["target"], "spf.easybill-mail.de");
-        assert_eq!(body["has_spf_record"], true);
         assert_eq!(
             body["spf_record"],
             "v=spf1 include:spf.easybill-mail.de ~all"
         );
         assert_eq!(
             body["included_domains"],
-            serde_json::json!(["spf.easybill-mail.de", "ipv4.spf.easybill-mail.de"])
+            serde_json::json!(["spf.easybill-mail.de"])
         );
         assert_eq!(body["checked_domains"], 3);
+        assert_eq!(body["error"], serde_json::Value::Null);
     }
 
     #[tokio::test]
-    async fn test_check_spf_found_by_ip() {
+    async fn test_check_spf_passes_by_ip() {
         let (status, body) =
             get_json("/api/v1/check-spf?domain=auc-online.de&target=spf.easybill-mail.de").await;
 
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["found"], true);
-        assert_eq!(body["fallback_check"], true);
+        assert_eq!(body["result"], "pass");
         assert_eq!(body["included_domains"], serde_json::json!([]));
         assert_eq!(body["checked_domains"], 4);
     }
 
     #[tokio::test]
-    async fn test_check_spf_not_found() {
+    async fn test_check_spf_fails_without_matching_network() {
         let (status, body) =
             get_json("/api/v1/check-spf?domain=other.com&target=spf.easybill-mail.de").await;
 
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["found"], false);
-        assert_eq!(body["fallback_check"], true);
+        assert_eq!(body["result"], "fail");
     }
 
     #[tokio::test]
@@ -317,7 +323,7 @@ mod tests {
             get_json("/api/v1/check-spf?domain=%20Example.COM.&target=SPF.Easybill-Mail.de.").await;
 
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["found"], true);
+        assert_eq!(body["result"], "pass");
         assert_eq!(body["domain"], "example.com");
         assert_eq!(body["target"], "spf.easybill-mail.de");
     }
@@ -336,11 +342,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_check_spf_reports_lookup_failure() {
+    async fn test_check_spf_reports_unknown_domain_as_without_record() {
         let (status, body) =
             get_json("/api/v1/check-spf?domain=unknown.example&target=spf.easybill-mail.de").await;
 
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        assert_eq!(body["error"], "DNS_LOOKUP_FAILED");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"], "none");
+        assert_eq!(body["spf_record"], serde_json::Value::Null);
+    }
+
+    #[tokio::test]
+    async fn test_check_spf_reports_failing_include_before_the_target_as_temperror() {
+        let (status, body) =
+            get_json("/api/v1/check-spf?domain=broken-before.example&target=spf.easybill-mail.de")
+                .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"], "temperror");
+        assert_eq!(body["error"]["domain"], "broken.example");
+        assert_eq!(body["error"]["reason"], "DNS_LOOKUP_FAILED");
+    }
+
+    #[tokio::test]
+    async fn test_check_spf_ignores_failing_include_after_the_target() {
+        let (status, body) =
+            get_json("/api/v1/check-spf?domain=broken-after.example&target=spf.easybill-mail.de")
+                .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"], "pass");
+    }
+
+    #[tokio::test]
+    async fn test_check_spf_reports_multiple_records_as_permerror() {
+        let (status, body) =
+            get_json("/api/v1/check-spf?domain=twice.example&target=spf.easybill-mail.de").await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"], "permerror");
+        assert_eq!(body["error"]["reason"], "MULTIPLE_SPF_RECORDS");
     }
 }
