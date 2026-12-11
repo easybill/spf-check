@@ -59,6 +59,7 @@ A `target` is considered "covered" by `domain` if **either**:
 ### Resolving a Chain (`resolve`)
 
 1. Fetch the SPF record of the domain (`SpnResolver::find_spf_record`). A domain with more than one SPF record fails with `MULTIPLE_SPF_RECORDS` (RFC 7208, section 4.5).
+   Term names are lowercased before parsing (`lowercase_term_names`), since they are case-insensitive (RFC 7208, section 4.6.1) but `decon-spf` only recognizes lowercase ones. Values stay untouched, because macro letters are case-sensitive.
 2. Collect every pass-qualified (`+`, the default) `ip4`/`ip6` network and every pass-qualified `include:` domain. Mechanisms with `-`, `~` or `?` qualifiers are ignored, as they never authorize anything.
 3. Follow `include:` references first (in record order), then `redirect=`. A `redirect` is ignored if the record contains an `all` mechanism (RFC 7208, section 6.1).
 4. **DNS lookup budget.** At most 10 lookups for `include` and `redirect` per chain; the lookup of the domain itself does not count. When the budget is reached, resolution stops and the networks and include names collected so far are used for the comparison. This is logged, not treated as an error.
