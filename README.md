@@ -26,47 +26,45 @@ GET /api/v1/check-spf?domain={domain}&target={target}
 #### Parameters
 
 - `domain`: The domain to check the SPF record for (e.g., `example.com`)
-- `target`: The domain to look for in the SPF include chain (e.g., `_spf.example.com`)
+- `target`: The SPF domain of the sending service whose authorization is checked (e.g., `_spf.example.com`). Its pass-qualified `ip4`/`ip6` networks, including those of its includes and redirect, are collected regardless of order; terms with other qualifiers are ignored
 
 #### Success Response
 
 ```json
 {
-    "found": true,
+    "result": "pass",
     "checked_domains": 3,
     "domain": "example.com",
     "target": "spf.protection.outlook.com",
     "elapsed_ms": 42,
-    "has_spf_record": true,
     "spf_record": "v=spf1 include:spf.protection.outlook.com -all",
     "included_domains": ["spf.protection.outlook.com"],
-    "fallback_check": false
+    "error": null
 }
 ```
 
-- `found`: Boolean indicating if the target was found in the SPF chain
-- `checked_domains`: Number of domains checked in the process
+The SPF record of `domain` is evaluated the way receivers do (RFC 7208), for every `ip4`/`ip6` network the `target` publishes: terms left to right, includes as they come, the first matching term decides. Terms after it are not evaluated, so a broken include after the target's does not matter, while one before it does.
+
+- `result`: `pass`, `fail`, `softfail`, `neutral`, `none` (no SPF record), `permerror` (invalid record, more than one record, include without record, more than 10 DNS lookups, macro in an include or redirect) or `temperror` (a lookup failed or exceeded the time budget of 2 seconds, so another attempt may give a different result; a failed lookup for the target also counts, unless the domain includes the target by name). With several networks, the first result other than `pass`
+- `checked_domains`: Number of SPF records looked up, for the domain and the target together
 - `domain`: The domain that was checked, normalized (lowercase, without surrounding whitespace or trailing dot)
 - `target`: The domain that was searched for, normalized the same way
 - `elapsed_ms`: Time taken for the check in milliseconds
-- `has_spf_record`: Boolean indicating if the domain has an SPF record
-- `spf_record`: The complete SPF record of the main domain (if exists, otherwise `null`)
-- `included_domains`: List of domains included in the main SPF record (if exists, otherwise `null`)
-- `fallback_check`: `true` if the target was not included by name, so the IP networks (`ip4`/`ip6`) of both SPF chains were compared to determine `found`; `false` if the target was found by name
+- `spf_record`: The complete SPF record of the checked domain, or `null` if it has none (`result: none`), its lookup failed (`temperror`) or it publishes more than one (`permerror`)
+- `included_domains`: The `include:` domains evaluated, in evaluation order
+- `error`: The error behind a `permerror` or `temperror` (otherwise `null`), with `domain`, `reason` (`DNS_LOOKUP_FAILED`, `TIME_BUDGET_EXCEEDED`, `MULTIPLE_SPF_RECORDS`, `MISSING_SPF_RECORD`, `SPF_PARSE_FAILED`, `DNS_LOOKUP_LIMIT_EXCEEDED` or `UNSUPPORTED_MACRO`) and a human-readable `detail`
+
+`a`, `mx`, `ptr` and `exists` mechanisms are not resolved: they never match, but count towards the limit of 10 DNS lookups. Macros (`%{i}`, `%{d}`, ...) are not expanded: an `include:` or `redirect=` with a macro is reported as `permerror` with `UNSUPPORTED_MACRO` when the evaluation reaches it, since receivers expand it with the sender's IP and address, which the check does not know.
 
 #### Error Response
 
 ```json
 {
-    "error": "DNS_LOOKUP_FAILED"
+    "error": "INVALID_DOMAIN"
 }
 ```
 
-Common error codes:
 - `INVALID_DOMAIN` (`400 Bad Request`): `domain` or `target` is empty
-- `DNS_LOOKUP_FAILED`: Unable to perform DNS lookup or `TXT` record does not exist
-- `SPF_PARSE_FAILED`: Invalid SPF record format
-- `MULTIPLE_SPF_RECORDS`: The domain publishes more than one SPF record, which receivers treat as a `permerror` (RFC 7208, section 4.5)
 
 ### Health Check
 
